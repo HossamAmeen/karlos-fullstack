@@ -55,6 +55,32 @@ def _period(
         # TruncDay/TruncMonth on DateField yields date objects.
         return series.get(key, zero)
 
+    # weekly: consecutive 7-day blocks starting at date_from (last may be shorter)
+    inv_d = inv_s if not by_month else _series(inv, "issue_date", "total", TruncDay)
+    pay_d = pay_s if not by_month else _series(pay, "paid_at", "amount", TruncDay)
+    exp_d = exp_s if not by_month else _series(exp, "expense_date", "amount", TruncDay)
+
+    def _window(series: dict, start: date, end: date) -> Decimal:
+        return quantize_money(
+            sum((v for k, v in series.items() if start <= k <= end), zero)
+        )
+
+    weekly = []
+    start = date_from
+    while start <= date_to:
+        end = min(start + timedelta(days=6), date_to)
+        weekly.append(
+            {
+                "week": len(weekly) + 1,
+                "date_from": start,
+                "date_to": end,
+                "invoices": _window(inv_d, start, end),
+                "payments": _window(pay_d, start, end),
+                "expenses": _window(exp_d, start, end),
+            }
+        )
+        start = end + timedelta(days=1)
+
     total_inv = _sum(inv, "total")
     total_pay = _sum(pay, "amount")
     total_exp = _sum(exp, "amount")
@@ -75,6 +101,7 @@ def _period(
             }
             for b in buckets
         ],
+        "weekly": weekly,
     }
 
 

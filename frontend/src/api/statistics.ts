@@ -13,6 +13,15 @@ export interface SeriesPoint {
   expenses: string
 }
 
+export interface WeekPoint {
+  week: number
+  date_from: string
+  date_to: string
+  invoices: string
+  payments: string
+  expenses: string
+}
+
 export interface RangeStatistics {
   date_from: string
   date_to: string
@@ -22,6 +31,7 @@ export interface RangeStatistics {
   profit: string
   group: 'day' | 'month'
   series: SeriesPoint[]
+  weekly: WeekPoint[]
 }
 
 export interface Statistics {

@@ -4,31 +4,32 @@ import { useRouter } from 'vue-router'
 
 import { ApiError } from '@/api/client'
 import { getStatistics, type Statistics } from '@/api/statistics'
+import StatsBarChart, { type BarPoint } from '@/components/StatsBarChart.vue'
 import UiCard from '@/components/ui/UiCard.vue'
-import UiSelect from '@/components/ui/UiSelect.vue'
+import UiButton from '@/components/ui/UiButton.vue'
+import UiInput from '@/components/ui/UiInput.vue'
 import { useAuthStore } from '@/stores/auth'
 
 const auth = useAuthStore()
 const router = useRouter()
 
-const now = new Date()
-const year = ref<number>(now.getFullYear())
-// 0 = whole year
-const month = ref<number>(now.getMonth() + 1)
-
-const years = Array.from({ length: 6 }, (_, i) => now.getFullYear() - i)
-const months = [
-  'يناير', 'فبراير', 'مارس', 'أبريل', 'مايو', 'يونيو',
-  'يوليو', 'أغسطس', 'سبتمبر', 'أكتوبر', 'نوفمبر', 'ديسمبر',
-]
-
 const pad = (n: number) => String(n).padStart(2, '0')
-const range = computed(() => {
-  const y = year.value
-  if (month.value === 0) return { from: `${y}-01-01`, to: `${y}-12-31` }
-  const last = new Date(y, month.value, 0).getDate()
-  return { from: `${y}-${pad(month.value)}-01`, to: `${y}-${pad(month.value)}-${pad(last)}` }
-})
+const iso = (d: Date) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`
+const now = new Date()
+// default: current month
+const dateFrom = ref(iso(new Date(now.getFullYear(), now.getMonth(), 1)))
+const dateTo = ref(iso(new Date(now.getFullYear(), now.getMonth() + 1, 0)))
+
+// range actually applied (server normalizes empty / reversed dates)
+const range = computed(() => ({
+  from: stats.value?.period.date_from ?? dateFrom.value,
+  to: stats.value?.period.date_to ?? dateTo.value,
+}))
+
+function resetToMonth() {
+  dateFrom.value = iso(new Date(now.getFullYear(), now.getMonth(), 1))
+  dateTo.value = iso(new Date(now.getFullYear(), now.getMonth() + 1, 0))
+}
 
 const stats = ref<Statistics | null>(null)
 const loading = ref(false)
@@ -38,7 +39,7 @@ async function load() {
   loading.value = true
   error.value = null
   try {
-    stats.value = await getStatistics({ date_from: range.value.from, date_to: range.value.to })
+    stats.value = await getStatistics({ date_from: dateFrom.value, date_to: dateTo.value })
   } catch (err) {
     if (err instanceof ApiError && err.status === 401) {
       auth.logout()
@@ -52,7 +53,7 @@ async function load() {
 }
 
 onMounted(() => void load())
-watch([year, month], () => void load())
+watch([dateFrom, dateTo], () => void load())
 
 const todayCards = computed<Card[]>(() => {
   const t = stats.value?.today
@@ -85,57 +86,37 @@ const cards = computed<Card[]>(() => {
   ]
 })
 
-// grouped bar chart (SVG), time flows right -> left (RTL)
-const W = 720
-const H = 280
-const PAD = { l: 12, r: 56, t: 14, b: 44 }
 const SERIES = [
   { k: 'invoices', name: 'فواتير' },
   { k: 'payments', name: 'مدفوعات' },
   { k: 'expenses', name: 'مصروفات' },
 ] as const
 
-function niceMax(v: number) {
-  if (v <= 0) return 1
-  const p = 10 ** Math.floor(Math.log10(v))
-  const n = v / p
-  return (n <= 1 ? 1 : n <= 2 ? 2 : n <= 5 ? 5 : 10) * p
-}
-const fmt = (n: number) =>
-  n >= 1_000_000 ? `${+(n / 1_000_000).toFixed(1)}M` : n >= 1000 ? `${+(n / 1000).toFixed(1)}k` : String(n)
-
-const hover = ref<number | null>(null)
-const chart = computed(() => {
-  const s = period.value?.series ?? []
-  const raw = Math.max(0, ...s.flatMap((x) => [Number(x.invoices), Number(x.payments), Number(x.expenses)]))
-  const max = niceMax(raw)
-  const h = H - PAD.t - PAD.b
-  const innerW = W - PAD.l - PAD.r
-  const slot = innerW / Math.max(1, s.length)
-  const bw = Math.max(2, Math.min(14, slot / 3.6))
-  const xc = (i: number) => W - PAD.r - slot * (i + 0.5)
-  const yv = (v: number) => PAD.t + h - (v / max) * h
-  const grid = [0, 1, 2, 3, 4].map((i) => ({ y: yv((max / 4) * i), t: fmt((max / 4) * i) }))
-  const bars = s.flatMap((x, i) =>
-    SERIES.map((d, j) => {
-      const v = Number(x[d.k])
-      const bh = Math.max(v > 0 ? 2 : 0, (v / max) * h)
-      return { k: d.k, i, x: xc(i) + (1 - j) * (bw + 1) - bw / 2, y: PAD.t + h - bh, w: bw, h: bh }
-    }),
-  )
-  const step = Math.max(1, Math.ceil(s.length / 10))
-  const labels = s
-    .map((x, i) => ({ i, t: period.value?.group === 'month' ? x.date.slice(5, 7) : x.date.slice(8), x: xc(i) }))
-    .filter((l) => l.i % step === 0)
-  return { bars, labels, grid, slot, xc, s }
-})
-const tip = computed(() => {
-  if (hover.value === null || !period.value) return null
-  const p = period.value.series[hover.value]
-  if (!p) return null
-  return { p, left: (chart.value.xc(hover.value) / W) * 100 }
-})
 const xTitle = computed(() => (period.value?.group === 'month' ? 'الشهر' : 'يوم الشهر'))
+const points = computed<BarPoint[]>(() =>
+  (period.value?.series ?? []).map((x) => ({
+    label: period.value?.group === 'month' ? x.date.slice(5, 7) : x.date.slice(8),
+    title: x.date,
+    invoices: x.invoices,
+    payments: x.payments,
+    expenses: x.expenses,
+  })),
+)
+
+// weekly: 7-day blocks starting at the range start (from the server)
+const short = (d: string) => `${d.slice(8)}/${d.slice(5, 7)}`
+const weeks = computed(() => period.value?.weekly ?? [])
+const weekPoints = computed<BarPoint[]>(() =>
+  weeks.value.map((w) => ({
+    label: `أ${w.week}`,
+    title: `الأسبوع ${w.week}: ${short(w.date_from)} – ${short(w.date_to)}`,
+    invoices: w.invoices,
+    payments: w.payments,
+    expenses: w.expenses,
+  })),
+)
+const net = (w: { payments: string; expenses: string }) =>
+  (Number(w.payments) - Number(w.expenses)).toFixed(2)
 </script>
 
 <template>
@@ -147,18 +128,14 @@ const xTitle = computed(() => (period.value?.group === 'month' ? 'الشهر' : 
       </div>
       <div class="filters">
         <label>
-          <span>السنة</span>
-          <UiSelect v-model="year">
-            <option v-for="y in years" :key="y" :value="y">{{ y }}</option>
-          </UiSelect>
+          <span>من</span>
+          <UiInput v-model="dateFrom" type="date" />
         </label>
         <label>
-          <span>الشهر</span>
-          <UiSelect v-model="month">
-            <option :value="0">كل السنة</option>
-            <option v-for="(m, i) in months" :key="m" :value="i + 1">{{ m }}</option>
-          </UiSelect>
+          <span>إلى</span>
+          <UiInput v-model="dateTo" type="date" />
         </label>
+        <UiButton variant="outline" type="button" @click="resetToMonth">الشهر الحالي</UiButton>
       </div>
     </header>
 
@@ -215,58 +192,65 @@ const xTitle = computed(() => (period.value?.group === 'month' ? 'الشهر' : 
           </span>
         </div>
 
-        <div class="chart-wrap" @mouseleave="hover = null">
-          <svg :viewBox="`0 0 ${W} ${H}`" class="chart" role="img" aria-label="رسم بياني للفواتير والمدفوعات والمصروفات">
-            <defs>
-              <linearGradient v-for="d in SERIES" :id="`g-${d.k}`" :key="d.k" x1="0" y1="0" x2="0" y2="1">
-                <stop offset="0%" :class="['stop-top', d.k]" />
-                <stop offset="100%" :class="['stop-bot', d.k]" />
-              </linearGradient>
-            </defs>
-            <g v-for="g in chart.grid" :key="g.y">
-              <line :x1="PAD.l" :x2="W - PAD.r" :y1="g.y" :y2="g.y" class="grid" />
-              <text :x="W - PAD.r + 8" :y="g.y + 3.5" class="tick" text-anchor="start">{{ g.t }}</text>
-            </g>
-            <rect
-              v-if="hover !== null"
-              :x="chart.xc(hover) - chart.slot / 2"
-              :y="PAD.t"
-              :width="chart.slot"
-              :height="H - PAD.t - PAD.b"
-              class="hl"
-              rx="4"
-            />
-            <rect
-              v-for="(b, i) in chart.bars"
-              :key="i"
-              :x="b.x" :y="b.y" :width="b.w" :height="b.h"
-              :fill="`url(#g-${b.k})`"
-              rx="2.5"
-            />
-            <text v-for="l in chart.labels" :key="l.i" :x="l.x" :y="H - PAD.b + 16" class="tick" text-anchor="middle">{{ l.t }}</text>
-            <text :x="(W - PAD.r + PAD.l) / 2" :y="H - 6" class="axis-title" text-anchor="middle">{{ xTitle }}</text>
-            <text :x="W - 4" :y="PAD.t - 3" class="axis-title" text-anchor="end">المبلغ</text>
-            <rect
-              v-for="(_, i) in chart.s"
-              :key="`h${i}`"
-              :x="chart.xc(i) - chart.slot / 2" :y="PAD.t" :width="chart.slot" :height="H - PAD.t - PAD.b"
-              fill="transparent"
-              @mouseenter="hover = i"
-            />
-          </svg>
-          <div v-if="tip" class="tip" :style="{ left: `${tip.left}%` }">
-            <b><bdi>{{ tip.p.date }}</bdi></b>
-            <span><i class="dot invoices" /> فواتير: {{ tip.p.invoices }}</span>
-            <span><i class="dot payments" /> مدفوعات: {{ tip.p.payments }}</span>
-            <span><i class="dot expenses" /> مصروفات: {{ tip.p.expenses }}</span>
-          </div>
-        </div>
+        <StatsBarChart :points="points" :x-title="xTitle" />
 
         <ul class="explain">
           <li><b>المحور الأفقي (السفلي):</b> الزمن — {{ xTitle }}، ويتحرك من اليمين إلى اليسار.</li>
           <li><b>المحور الرأسي (الجانبي):</b> المبلغ بالجنيه (k = ألف، M = مليون).</li>
           <li><b>الأعمدة:</b> كل مجموعة = فواتير مؤكدة، مدفوعات مستلمة، مصروفات في نفس الفترة. مرّر الماوس لرؤية القيم.</li>
         </ul>
+      </UiCard>
+
+      <UiCard v-if="weeks.length">
+        <div class="chart-head">
+          <div>
+            <strong>الحركة الأسبوعية</strong>
+            <p class="muted small">
+              كل أسبوع = 7 أيام تبدأ من <bdi>{{ range.from }}</bdi>
+            </p>
+          </div>
+          <span class="legend">
+            <span v-for="d in SERIES" :key="d.k" class="chip"><i :class="['dot', d.k]" /> {{ d.name }}</span>
+          </span>
+        </div>
+
+        <StatsBarChart :points="weekPoints" x-title="الأسبوع" />
+
+        <div class="table-wrap">
+          <table class="weeks">
+            <thead>
+              <tr>
+                <th>الأسبوع</th>
+                <th>من</th>
+                <th>إلى</th>
+                <th>فواتير</th>
+                <th>مدفوعات</th>
+                <th>مصروفات</th>
+                <th>صافي الخزنة</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="w in weeks" :key="w.week">
+                <td>{{ w.week }}</td>
+                <td><bdi>{{ w.date_from }}</bdi></td>
+                <td><bdi>{{ w.date_to }}</bdi></td>
+                <td>{{ w.invoices }}</td>
+                <td>{{ w.payments }}</td>
+                <td>{{ w.expenses }}</td>
+                <td :data-negative="Number(net(w)) < 0">{{ net(w) }}</td>
+              </tr>
+            </tbody>
+            <tfoot>
+              <tr>
+                <td colspan="3">الإجمالي</td>
+                <td>{{ period?.invoices }}</td>
+                <td>{{ period?.payments }}</td>
+                <td>{{ period?.expenses }}</td>
+                <td :data-negative="Number(net(period!)) < 0">{{ net(period!) }}</td>
+              </tr>
+            </tfoot>
+          </table>
+        </div>
       </UiCard>
 
       <h2 class="sub-title">إجماليات عامة</h2>
@@ -298,7 +282,9 @@ const xTitle = computed(() => (period.value?.group === 'month' ? 'الشهر' : 
 }
 .filters {
   display: flex;
+  flex-wrap: wrap;
   gap: 0.75rem;
+  align-items: flex-end;
 }
 .filters label {
   display: grid;
@@ -409,12 +395,6 @@ h1 {
 .dot.invoices { background: #3b82f6; }
 .dot.payments { background: #10b981; }
 .dot.expenses { background: #ef4444; }
-.stop-top.invoices { stop-color: #60a5fa; }
-.stop-bot.invoices { stop-color: #2563eb; }
-.stop-top.payments { stop-color: #34d399; }
-.stop-bot.payments { stop-color: #059669; }
-.stop-top.expenses { stop-color: #f87171; }
-.stop-bot.expenses { stop-color: #dc2626; }
 .chip {
   display: inline-flex;
   align-items: center;
@@ -427,45 +407,32 @@ h1 {
   font-size: 0.8rem;
   margin: 0.2rem 0 0;
 }
-.chart-wrap {
-  position: relative;
+.table-wrap {
+  overflow-x: auto;
+  margin-top: 0.75rem;
 }
-.chart {
+.weeks {
   width: 100%;
-  height: auto;
-  display: block;
-}
-.grid {
-  stroke: hsl(var(--border));
-  stroke-dasharray: 3 4;
-}
-.hl {
-  fill: hsl(var(--muted-foreground) / 0.08);
-}
-.tick {
-  font-size: 11px;
-  fill: hsl(var(--muted-foreground));
-}
-.axis-title {
-  font-size: 11px;
-  font-weight: 600;
-  fill: hsl(var(--muted-foreground));
-}
-.tip {
-  position: absolute;
-  top: 0;
-  transform: translateX(-50%);
-  display: grid;
-  gap: 0.15rem;
-  padding: 0.5rem 0.7rem;
-  font-size: 0.8rem;
-  background: hsl(var(--card, 0 0% 100%));
-  border: 1px solid hsl(var(--border));
-  border-radius: 0.6rem;
-  box-shadow: 0 6px 20px rgb(0 0 0 / 0.12);
-  pointer-events: none;
+  border-collapse: collapse;
+  font-size: 0.85rem;
   white-space: nowrap;
-  z-index: 2;
+}
+.weeks th,
+.weeks td {
+  padding: 0.45rem 0.6rem;
+  text-align: right;
+  border-bottom: 1px solid hsl(var(--border));
+}
+.weeks th {
+  color: hsl(var(--muted-foreground));
+  font-weight: 600;
+}
+.weeks tfoot td {
+  font-weight: 700;
+  border-bottom: none;
+}
+.weeks td[data-negative='true'] {
+  color: hsl(var(--destructive));
 }
 .explain {
   margin: 0.75rem 0 0;

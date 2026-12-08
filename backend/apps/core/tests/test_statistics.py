@@ -91,6 +91,17 @@ class StatisticsPeriodTests(StatisticsApiTests):
         self.assertEqual(data["profit"], Decimal("90.00"))
         self.assertEqual(data["group"], "day")
         self.assertEqual(len(data["series"]), 31)
+        weekly = data["weekly"]
+        self.assertEqual(len(weekly), 5)
+        self.assertEqual(weekly[0]["date_from"], date(2025, 3, 1))
+        self.assertEqual(weekly[0]["date_to"], date(2025, 3, 7))
+        self.assertEqual(weekly[0]["payments"], Decimal("25.00"))
+        self.assertEqual(weekly[0]["expenses"], Decimal("10.00"))
+        self.assertEqual(weekly[4]["date_from"], date(2025, 3, 29))
+        self.assertEqual(weekly[4]["date_to"], date(2025, 3, 31))
+        self.assertEqual(
+            sum(w["invoices"] for w in weekly), Decimal("100.00")
+        )
 
     def test_year_range_groups_by_month(self) -> None:
         data = self.client.get(
@@ -99,6 +110,7 @@ class StatisticsPeriodTests(StatisticsApiTests):
         ).data["period"]
         self.assertEqual(data["group"], "month")
         self.assertEqual(len(data["series"]), 12)
+        self.assertEqual(len(data["weekly"]), 53)
 
     def test_invalid_date(self) -> None:
         r = self.client.get(reverse("statistics"), {"date_from": "nope"})
