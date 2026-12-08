@@ -1,18 +1,39 @@
 from __future__ import annotations
 
-from decimal import Decimal
+from decimal import ROUND_CEILING, ROUND_HALF_UP, Decimal
 
 from django.core.exceptions import ValidationError
 
 from apps.services.models import Service
 
 TWO = Decimal("0.01")
+ONE = Decimal("1")
 CM_PER_METER = Decimal("100")
 AREA_DIVISOR = Decimal("10000")
+#: Invoice totals are billed in whole steps of this size (5 ج.م).
+TOTAL_STEP = Decimal("5")
 
 
 def quantize_money(value: Decimal) -> Decimal:
     return value.quantize(TWO)
+
+
+def round_invoice_total(value: Decimal) -> Decimal:
+    """Round an invoice total to a billable amount.
+
+    Two steps, in this order:
+
+    1. drop the fraction to the nearest whole unit (9.6 -> 10, 9.2 -> 9);
+    2. round that whole unit **up** to the next multiple of
+       :data:`TOTAL_STEP` (93 -> 95, 97 -> 100, 95 -> 95).
+
+    Step 1 happens first on purpose: 95.20 bills as 95, not 100.
+    """
+    if value <= 0:
+        return quantize_money(Decimal("0"))
+    whole = value.quantize(ONE, rounding=ROUND_HALF_UP)
+    steps = (whole / TOTAL_STEP).to_integral_value(rounding=ROUND_CEILING)
+    return quantize_money(steps * TOTAL_STEP)
 
 
 def compute_line_subtotal(

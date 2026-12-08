@@ -163,7 +163,7 @@ class InvoiceApiTests(APITestCase):
         )
         self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
 
-    def test_confirm_requires_items_and_locks_edits(self) -> None:
+    def test_confirm_requires_items_and_locks_the_header(self) -> None:
         self.authenticate()
         invoice = self.create_draft()
         confirm_url = reverse("invoice-confirm", args=[invoice["id"]])
@@ -180,9 +180,20 @@ class InvoiceApiTests(APITestCase):
         self.assertEqual(confirmed.status_code, status.HTTP_200_OK)
         self.assertEqual(confirmed.data["status"], Invoice.Status.CONFIRMED)
 
-        blocked = self.client.post(
+        # Pieces/services stay editable on a confirmed invoice until it is
+        # printed; see ConfirmedInvoiceEditingTests.
+        added = self.client.post(
             items_url,
             {"service": self.fixed_service.id},
+            format="json",
+        )
+        self.assertEqual(added.status_code, status.HTTP_201_CREATED, added.data)
+        self.assertEqual(added.data["total"], "200.00")
+
+        # The header is still draft-only.
+        blocked = self.client.patch(
+            reverse("invoice-detail", args=[invoice["id"]]),
+            {"issue_date": "2026-01-01"},
             format="json",
         )
         self.assertEqual(blocked.status_code, status.HTTP_400_BAD_REQUEST)
@@ -338,6 +349,80 @@ class InvoiceApiTests(APITestCase):
         self.assertEqual(response.data["subtotal"], "220.00")
         self.assertEqual(response.data["total"], "220.00")
         self.assertEqual(len(response.data["items"]), 2)
+
+    def test_total_rounds_whole_units_up_to_multiple_of_five(self) -> None:
+        self.authenticate()
+        invoice = self.create_draft()
+        items_url = reverse("invoice-add-item", args=[invoice["id"]])
+        response = self.client.post(
+            items_url,
+            {"service": self.fixed_service.id, "unit_price": "93.00"},
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED, response.data)
+        # 93 is not a multiple of 5 -> billed as 95.
+        self.assertEqual(response.data["subtotal"], "93.00")
+        self.assertEqual(response.data["total"], "95.00")
+        self.assertEqual(response.data["rounding_adjustment"], "2.00")
+
+    def test_total_drops_fraction_before_rounding_to_five(self) -> None:
+        self.authenticate()
+        invoice = self.create_draft()
+        items_url = reverse("invoice-add-item", args=[invoice["id"]])
+        response = self.client.post(
+            items_url,
+            {"service": self.fixed_service.id, "unit_price": "95.20"},
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED, response.data)
+        # 95.20 -> 95 (nearest whole) -> already a multiple of 5, so no step up.
+        self.assertEqual(response.data["subtotal"], "95.20")
+        self.assertEqual(response.data["total"], "95.00")
+        self.assertEqual(response.data["rounding_adjustment"], "-0.20")
+
+    def test_total_rounds_up_after_invoice_discount(self) -> None:
+        self.authenticate()
+        invoice = self.create_draft()
+        items_url = reverse("invoice-add-item", args=[invoice["id"]])
+        self.client.post(
+            items_url,
+            {"service": self.fixed_service.id, "unit_price": "100.00"},
+            format="json",
+        )
+        detail_url = reverse("invoice-detail", args=[invoice["id"]])
+        # 100 - 3 = 97 -> 100
+        discounted = self.client.patch(
+            detail_url, {"discount_amount": "3.00"}, format="json"
+        )
+        self.assertEqual(discounted.status_code, status.HTTP_200_OK, discounted.data)
+        self.assertEqual(discounted.data["subtotal"], "100.00")
+        self.assertEqual(discounted.data["total"], "100.00")
+        self.assertEqual(discounted.data["rounding_adjustment"], "3.00")
+
+    def test_payment_follows_rounded_total(self) -> None:
+        self.authenticate()
+        invoice = self.create_draft()
+        items_url = reverse("invoice-add-item", args=[invoice["id"]])
+        self.client.post(
+            items_url,
+            {"service": self.fixed_service.id, "unit_price": "93.00"},
+            format="json",
+        )
+        confirmed = self.client.post(
+            reverse("invoice-confirm", args=[invoice["id"]]), {}, format="json"
+        )
+        self.assertEqual(confirmed.status_code, status.HTTP_200_OK, confirmed.data)
+        self.assertEqual(confirmed.data["total"], "95.00")
+        self.assertEqual(confirmed.data["amount_remaining"], "95.00")
+
+        pay_url = reverse("invoice-pay", args=[invoice["id"]])
+        over = self.client.post(pay_url, {"amount": "95.01"}, format="json")
+        self.assertEqual(over.status_code, status.HTTP_400_BAD_REQUEST, over.data)
+
+        paid = self.client.post(pay_url, {"amount": "95.00"}, format="json")
+        self.assertEqual(paid.status_code, status.HTTP_200_OK, paid.data)
+        self.assertEqual(paid.data["amount_remaining"], "0.00")
+        self.assertTrue(paid.data["is_settled"])
 
     def test_add_piece_with_manual_measure_ignores_dimensions(self) -> None:
         self.authenticate()
@@ -754,3 +839,293 @@ class PaymentListTests(APITestCase):
         self.assertEqual(summary["total_payments"], Decimal("30.00"))
         self.assertEqual(summary["count"], 2)
         self.assertEqual({r["method"] for r in summary["by_method"]}, {"cash", "instapay"})
+
+
+class ConfirmedInvoiceEditingTests(APITestCase):
+    """Pieces/services stay editable on a confirmed invoice until it is printed."""
+
+    def setUp(self) -> None:
+        user = User.objects.create_user(username="editor", password="pass12345")
+        self.client.force_authenticate(user=user)
+        self.client_obj = Client.objects.create(name="Sara", phone="01000000011")
+        category = ServiceCategory.objects.create(name="Glass")
+        self.qty = Service.objects.create(
+            name="Qty",
+            service_category=category,
+            cost=Decimal("25.00"),
+            cost_method=Service.CostMethod.QUANTITY,
+        )
+
+    # -- helpers -----------------------------------------------------------
+    def _draft(self, items: int = 1) -> dict:
+        invoice = self.client.post(
+            reverse("invoice-list"), {"client": self.client_obj.id}, format="json"
+        ).data
+        for _ in range(items):
+            self.client.post(
+                reverse("invoice-add-item", args=[invoice["id"]]),
+                {"service": self.qty.id, "quantity": "2"},
+                format="json",
+            )
+        return self.client.get(reverse("invoice-detail", args=[invoice["id"]])).data
+
+    def _confirm(self, invoice_id: int, amount_paid: str | None = None) -> dict:
+        payload = {} if amount_paid is None else {"amount_paid": amount_paid}
+        response = self.client.post(
+            reverse("invoice-confirm", args=[invoice_id]), payload, format="json"
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+        return dict(response.data)
+
+    def _confirmed(self, items: int = 1, amount_paid: str | None = None) -> dict:
+        return self._confirm(self._draft(items)["id"], amount_paid)
+
+    def _print(self, invoice_id: int) -> None:
+        response = self.client.post(reverse("invoice-print-invoice", args=[invoice_id]))
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+
+    def _add_piece(self, invoice_id: int):
+        return self.client.post(
+            reverse("invoice-add-piece", args=[invoice_id]),
+            {"quantity": "1", "items": [{"service": self.qty.id, "quantity": "2"}]},
+            format="json",
+        )
+
+    def _add_service(self, invoice_id: int, piece_id: int):
+        return self.client.post(
+            reverse("invoice-add-item", args=[invoice_id]),
+            {"service": self.qty.id, "quantity": "2", "piece": piece_id},
+            format="json",
+        )
+
+    def _patch_item(self, invoice_id: int, item_id: int, **data):
+        return self.client.patch(
+            reverse("invoice-item-detail", args=[invoice_id, item_id]),
+            data,
+            format="json",
+        )
+
+    def _patch_piece(self, invoice_id: int, piece_id: int, **data):
+        return self.client.patch(
+            reverse("invoice-piece-detail", args=[invoice_id, piece_id]),
+            data,
+            format="json",
+        )
+
+    # -- adding ------------------------------------------------------------
+    def test_confirmed_unprinted_allows_add_piece(self) -> None:
+        invoice = self._confirmed()
+        self.assertEqual(invoice["total"], "50.00")
+
+        response = self._add_piece(invoice["id"])
+
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED, response.data)
+        self.assertEqual(response.data["status"], "confirmed")
+        self.assertEqual(len(response.data["pieces"]), 2)
+        self.assertEqual(response.data["total"], "100.00")
+
+    def test_confirmed_unprinted_allows_add_service_to_existing_piece(self) -> None:
+        invoice = self._confirmed()
+        piece_id = invoice["pieces"][0]["id"]
+
+        response = self._add_service(invoice["id"], piece_id)
+
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED, response.data)
+        self.assertEqual(len(response.data["pieces"]), 1)
+        self.assertEqual(len(response.data["pieces"][0]["items"]), 2)
+        self.assertEqual(response.data["pieces"][0]["piece_subtotal"], "100.00")
+        self.assertEqual(response.data["total"], "100.00")
+
+    def test_adding_to_a_settled_invoice_reopens_the_remaining(self) -> None:
+        invoice = self._confirmed(amount_paid="50.00")
+        self.assertTrue(invoice["is_settled"])
+        self.assertEqual(invoice["payment_status"], "paid")
+
+        response = self._add_piece(invoice["id"])
+
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED, response.data)
+        self.assertEqual(response.data["total"], "100.00")
+        self.assertEqual(response.data["amount_paid"], "50.00")
+        self.assertEqual(response.data["amount_remaining"], "50.00")
+        self.assertEqual(response.data["payment_status"], "partial")
+        self.assertFalse(response.data["is_settled"])
+
+    def test_adding_to_a_confirmed_invoice_raises_the_client_balance(self) -> None:
+        invoice = self._confirmed()
+        self._add_piece(invoice["id"])
+
+        statement = self.client.get(
+            reverse("client-statement", args=[self.client_obj.id])
+        ).data
+
+        self.assertEqual(statement["total_charged"], "100.00")
+        self.assertEqual(statement["balance_due"], "100.00")
+
+    # -- editing -----------------------------------------------------------
+    def test_confirmed_unprinted_allows_item_price_edit(self) -> None:
+        invoice = self._confirmed()
+        item_id = invoice["items"][0]["id"]
+
+        response = self._patch_item(invoice["id"], item_id, unit_price="35.00")
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+        self.assertEqual(response.data["items"][0]["unit_price"], "35.00")
+        self.assertEqual(response.data["total"], "70.00")
+
+    def test_confirmed_unprinted_allows_piece_quantity_edit(self) -> None:
+        invoice = self._confirmed()
+        piece_id = invoice["pieces"][0]["id"]
+
+        response = self._patch_piece(invoice["id"], piece_id, quantity="3")
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+        self.assertEqual(response.data["pieces"][0]["piece_total"], "150.00")
+        self.assertEqual(response.data["total"], "150.00")
+
+    def test_confirmed_edit_rejected_when_payment_exceeds_new_total(self) -> None:
+        invoice = self._confirmed(amount_paid="50.00")
+        item_id = invoice["items"][0]["id"]
+
+        response = self._patch_item(invoice["id"], item_id, unit_price="10.00")
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        fresh = self.client.get(reverse("invoice-detail", args=[invoice["id"]])).data
+        self.assertEqual(fresh["total"], "50.00")
+        self.assertEqual(fresh["items"][0]["unit_price"], "25.00")
+
+    # -- printed / cancelled stay frozen -----------------------------------
+    def test_printed_confirmed_invoice_blocks_adding_and_editing(self) -> None:
+        invoice = self._confirmed()
+        piece_id = invoice["pieces"][0]["id"]
+        item_id = invoice["items"][0]["id"]
+        self._print(invoice["id"])
+
+        self.assertEqual(
+            self._add_piece(invoice["id"]).status_code, status.HTTP_400_BAD_REQUEST
+        )
+        self.assertEqual(
+            self._add_service(invoice["id"], piece_id).status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+        self.assertEqual(
+            self._patch_item(invoice["id"], item_id, unit_price="35.00").status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+        self.assertEqual(
+            self._patch_piece(invoice["id"], piece_id, quantity="3").status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+        fresh = self.client.get(reverse("invoice-detail", args=[invoice["id"]])).data
+        self.assertEqual(fresh["total"], "50.00")
+
+    def test_printed_draft_blocks_adding(self) -> None:
+        """Printing freezes a draft too, matching the existing removal rule."""
+        invoice = self._draft()
+        self._print(invoice["id"])
+
+        self.assertEqual(
+            self._add_piece(invoice["id"]).status_code, status.HTTP_400_BAD_REQUEST
+        )
+
+    def test_cancelled_invoice_blocks_adding(self) -> None:
+        invoice = self._confirmed()
+        self.client.post(reverse("invoice-cancel", args=[invoice["id"]]))
+
+        self.assertEqual(
+            self._add_piece(invoice["id"]).status_code, status.HTTP_400_BAD_REQUEST
+        )
+
+
+class PieceCountIsIntegerTests(APITestCase):
+    """عدد القطع is a count of physical pieces: a whole number, never a fraction."""
+
+    def setUp(self) -> None:
+        user = User.objects.create_user(username="counter", password="pass12345")
+        self.client.force_authenticate(user=user)
+        self.client_obj = Client.objects.create(name="Nabil", phone="01000000012")
+        category = ServiceCategory.objects.create(name="Glass")
+        self.fixed = Service.objects.create(
+            name="Fixed",
+            service_category=category,
+            cost=Decimal("20.00"),
+            cost_method=Service.CostMethod.FIXED,
+        )
+        self.invoice_id = self.client.post(
+            reverse("invoice-list"), {"client": self.client_obj.id}, format="json"
+        ).data["id"]
+
+    def _add_piece(self, quantity):
+        return self.client.post(
+            reverse("invoice-add-piece", args=[self.invoice_id]),
+            {"quantity": quantity, "items": [{"service": self.fixed.id}]},
+            format="json",
+        )
+
+    def _patch_piece(self, piece_id: int, quantity):
+        return self.client.patch(
+            reverse("invoice-piece-detail", args=[self.invoice_id, piece_id]),
+            {"quantity": quantity},
+            format="json",
+        )
+
+    def test_whole_count_is_accepted_and_returned_as_an_integer(self) -> None:
+        response = self._add_piece(3)
+
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED, response.data)
+        piece = response.data["pieces"][0]
+        self.assertEqual(piece["quantity"], 3)
+        self.assertIsInstance(piece["quantity"], int)
+        self.assertEqual(piece["piece_subtotal"], "20.00")
+        self.assertEqual(piece["piece_total"], "60.00")
+
+    def test_a_whole_count_sent_as_text_still_works(self) -> None:
+        response = self._add_piece("2")
+
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED, response.data)
+        self.assertEqual(response.data["pieces"][0]["quantity"], 2)
+
+    def test_fractional_count_is_rejected_on_create(self) -> None:
+        for value in ("2.5", 1.5, "0.001"):
+            with self.subTest(value=value):
+                response = self._add_piece(value)
+                self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+                self.assertIn("quantity", response.data)
+
+    def test_zero_and_negative_counts_are_rejected(self) -> None:
+        for value in (0, -1):
+            with self.subTest(value=value):
+                self.assertEqual(
+                    self._add_piece(value).status_code, status.HTTP_400_BAD_REQUEST
+                )
+
+    def test_fractional_count_is_rejected_on_update(self) -> None:
+        piece_id = self._add_piece(1).data["pieces"][0]["id"]
+
+        self.assertEqual(
+            self._patch_piece(piece_id, "1.5").status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+        self.assertEqual(
+            self._patch_piece(piece_id, 0).status_code, status.HTTP_400_BAD_REQUEST
+        )
+        updated = self._patch_piece(piece_id, 4)
+        self.assertEqual(updated.status_code, status.HTTP_200_OK, updated.data)
+        self.assertEqual(updated.data["pieces"][0]["quantity"], 4)
+        self.assertEqual(updated.data["pieces"][0]["piece_total"], "80.00")
+
+    def test_piece_count_sent_with_a_standalone_service_is_whole(self) -> None:
+        items_url = reverse("invoice-add-item", args=[self.invoice_id])
+        rejected = self.client.post(
+            items_url,
+            {"service": self.fixed.id, "piece_quantity": "2.5"},
+            format="json",
+        )
+        self.assertEqual(rejected.status_code, status.HTTP_400_BAD_REQUEST)
+
+        created = self.client.post(
+            items_url,
+            {"service": self.fixed.id, "piece_quantity": "2"},
+            format="json",
+        )
+        self.assertEqual(created.status_code, status.HTTP_201_CREATED, created.data)
+        self.assertEqual(created.data["pieces"][0]["quantity"], 2)

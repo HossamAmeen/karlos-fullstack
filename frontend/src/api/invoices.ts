@@ -31,7 +31,8 @@ export interface InvoicePiece {
   id: number
   length: string | null
   width: string | null
-  quantity: string
+  /** How many identical pieces — a whole number. */
+  quantity: number
   notes: string
   piece_subtotal: string
   piece_total: string
@@ -51,6 +52,7 @@ export interface Invoice {
   discount_amount: string
   notes: string
   subtotal: string
+  rounding_adjustment: string
   total: string
   amount_paid: string
   amount_remaining: string
@@ -84,7 +86,7 @@ export interface InvoiceItemPayload {
   measure?: string
   discount_amount?: string
   piece?: number
-  piece_quantity?: string
+  piece_quantity?: number
 }
 
 export interface InvoicePieceItemPayload {
@@ -98,7 +100,7 @@ export interface InvoicePieceItemPayload {
 export interface InvoicePiecePayload {
   length?: string
   width?: string
-  quantity?: string
+  quantity?: number
   notes?: string
   items: InvoicePieceItemPayload[]
 }
@@ -106,7 +108,7 @@ export interface InvoicePiecePayload {
 export interface InvoicePieceUpdatePayload {
   length?: string
   width?: string
-  quantity?: string
+  quantity?: number
   notes?: string
 }
 

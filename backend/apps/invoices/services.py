@@ -18,7 +18,12 @@ from apps.invoices.models import (
     Payment,
 )
 from apps.services.models import Service
-from apps.services.pricing import apply_discount, compute_line_subtotal, quantize_money
+from apps.services.pricing import (
+    apply_discount,
+    compute_line_subtotal,
+    quantize_money,
+    round_invoice_total,
+)
 
 
 class PaymentService:
@@ -108,6 +113,26 @@ class InvoiceService:
             raise ValidationError({"status": "Only draft invoices can be modified."})
 
     @staticmethod
+    def _clean_piece_count(value) -> int:
+        """A piece count is how many identical pieces: a whole number >= 1."""
+        if value is None:
+            return 1
+        try:
+            count = Decimal(str(value))
+        except (ArithmeticError, ValueError):
+            raise ValidationError(
+                {"quantity": "Piece count must be a whole number."}
+            ) from None
+        if count != count.to_integral_value():
+            raise ValidationError(
+                {"quantity": "Piece count must be a whole number, not a fraction."}
+            )
+        count = int(count)
+        if count < 1:
+            raise ValidationError({"quantity": "Piece count must be at least 1."})
+        return count
+
+    @staticmethod
     def _needs_dimensions(cost_method: str) -> bool:
         return cost_method in (
             Service.CostMethod.ONE_DIMENSION,
@@ -120,10 +145,10 @@ class InvoiceService:
         subtotal = quantize_money(
             sum((item.line_total for item in items), Decimal("0"))
         )
-        quantity = piece.quantity if piece.quantity is not None else Decimal("1")
+        quantity = int(piece.quantity) if piece.quantity is not None else 1
         if quantity <= 0:
             raise ValidationError(
-                {"quantity": "Piece quantity must be greater than 0."}
+                {"quantity": "Piece count must be a whole number greater than 0."}
             )
         piece.piece_subtotal = subtotal
         piece.piece_total = quantize_money(subtotal * quantity)
@@ -143,11 +168,13 @@ class InvoiceService:
         if drop_excess_discount and invoice.discount_amount > subtotal:
             # After a removal the discount no longer fits: cancel it.
             invoice.discount_amount = Decimal("0.00")
-        total = apply_discount(
+        net = apply_discount(
             amount=subtotal,
             discount=invoice.discount_amount,
             field="discount_amount",
         )
+        # The billed total is whole pounds rounded up to the next multiple of 5.
+        total = round_invoice_total(net)
         invoice.subtotal = subtotal
         invoice.total = total
         invoice.is_settled = invoice.amount_paid >= total
@@ -163,8 +190,10 @@ class InvoiceService:
         return invoice
 
     @staticmethod
-    def _ensure_removable(invoice: Invoice) -> None:
-        """Items/pieces may be removed from draft or confirmed invoices until printed."""
+    def _ensure_mutable(invoice: Invoice) -> None:
+        """Pieces/services may be added, edited or removed while a draft, and on a
+        confirmed invoice until it is printed.
+        """
         if invoice.status == Invoice.Status.CANCELLED:
             raise ValidationError({"status": "Cancelled invoices cannot be modified."})
         if invoice.printed_at is not None:
@@ -173,7 +202,7 @@ class InvoiceService:
             )
 
     @staticmethod
-    def _finish_removal(invoice: Invoice) -> Invoice:
+    def _finish_mutation(invoice: Invoice) -> Invoice:
         invoice = InvoiceService._recalculate_locked(
             invoice, drop_excess_discount=True
         )
@@ -383,16 +412,12 @@ class InvoiceService:
         invoice: Invoice,
         length: Decimal | None,
         width: Decimal | None,
-        quantity: Decimal,
+        quantity: int,
         notes: str,
         created_by: AbstractBaseUser | None,
         updated_by: AbstractBaseUser | None,
     ) -> InvoicePiece:
-        qty = quantity if quantity is not None else Decimal("1")
-        if qty <= 0:
-            raise ValidationError(
-                {"quantity": "Piece quantity must be greater than 0."}
-            )
+        qty = InvoiceService._clean_piece_count(quantity)
         if (length is not None and length < 0) or (width is not None and width < 0):
             raise ValidationError(
                 {
@@ -502,13 +527,13 @@ class InvoiceService:
         items: list[dict],
         length: Decimal | None = None,
         width: Decimal | None = None,
-        quantity: Decimal = Decimal("1"),
+        quantity: int = 1,
         notes: str = "",
         created_by: AbstractBaseUser | None = None,
         updated_by: AbstractBaseUser | None = None,
     ) -> Invoice:
         invoice = Invoice.objects.select_for_update().get(pk=invoice.pk)
-        InvoiceService._ensure_draft(invoice)
+        InvoiceService._ensure_mutable(invoice)
         if not items:
             raise ValidationError({"items": "A piece requires at least one service."})
 
@@ -533,7 +558,7 @@ class InvoiceService:
                 created_by=created_by,
                 updated_by=updated_by,
             )
-        return InvoiceService._recalculate_locked(invoice)
+        return InvoiceService._finish_mutation(invoice)
 
     @staticmethod
     @transaction.atomic
@@ -543,12 +568,12 @@ class InvoiceService:
         piece: InvoicePiece,
         length: Decimal | None = None,
         width: Decimal | None = None,
-        quantity: Decimal | None = None,
+        quantity: int | None = None,
         notes: str | None = None,
         updated_by: AbstractBaseUser | None = None,
     ) -> Invoice:
         invoice = Invoice.objects.select_for_update().get(pk=invoice.pk)
-        InvoiceService._ensure_draft(invoice)
+        InvoiceService._ensure_mutable(invoice)
         piece = InvoicePiece.objects.select_for_update().get(
             pk=piece.pk, invoice=invoice
         )
@@ -568,31 +593,27 @@ class InvoiceService:
             piece.length = new_length
             piece.width = new_width
         if quantity is not None:
-            if quantity <= 0:
-                raise ValidationError(
-                    {"quantity": "Piece quantity must be greater than 0."}
-                )
-            piece.quantity = quantity
+            piece.quantity = InvoiceService._clean_piece_count(quantity)
         if notes is not None:
             piece.notes = notes.strip()
         if updated_by is not None:
             piece.updated_by = updated_by  # type: ignore[assignment]
         piece.save()
         InvoiceService._recalculate_piece_items(piece)
-        return InvoiceService._recalculate_locked(invoice)
+        return InvoiceService._finish_mutation(invoice)
 
     @staticmethod
     @transaction.atomic
     def remove_piece(*, invoice: Invoice, piece: InvoicePiece) -> Invoice:
         invoice = Invoice.objects.select_for_update().get(pk=invoice.pk)
-        InvoiceService._ensure_removable(invoice)
+        InvoiceService._ensure_mutable(invoice)
         piece = InvoicePiece.objects.select_for_update().get(
             pk=piece.pk, invoice=invoice
         )
         for item in piece.items.all():
             item.delete()
         piece.delete()
-        return InvoiceService._finish_removal(invoice)
+        return InvoiceService._finish_mutation(invoice)
 
     @staticmethod
     @transaction.atomic
@@ -607,12 +628,12 @@ class InvoiceService:
         measure: Decimal | None = None,
         discount_amount: Decimal = Decimal("0"),
         piece: InvoicePiece | None = None,
-        piece_quantity: Decimal | None = None,
+        piece_quantity: int | None = None,
         created_by: AbstractBaseUser | None = None,
         updated_by: AbstractBaseUser | None = None,
     ) -> Invoice:
         invoice = Invoice.objects.select_for_update().get(pk=invoice.pk)
-        InvoiceService._ensure_draft(invoice)
+        InvoiceService._ensure_mutable(invoice)
 
         if piece is not None:
             try:
@@ -637,9 +658,7 @@ class InvoiceService:
                 invoice=invoice,
                 length=length,
                 width=width,
-                quantity=(
-                    piece_quantity if piece_quantity is not None else Decimal("1")
-                ),
+                quantity=(piece_quantity if piece_quantity is not None else 1),
                 notes="",
                 created_by=created_by,
                 updated_by=updated_by,
@@ -656,7 +675,7 @@ class InvoiceService:
             created_by=created_by,
             updated_by=updated_by,
         )
-        return InvoiceService._recalculate_locked(invoice)
+        return InvoiceService._finish_mutation(invoice)
 
     @staticmethod
     @transaction.atomic
@@ -673,7 +692,7 @@ class InvoiceService:
         updated_by: AbstractBaseUser | None = None,
     ) -> Invoice:
         invoice = Invoice.objects.select_for_update().get(pk=invoice.pk)
-        InvoiceService._ensure_draft(invoice)
+        InvoiceService._ensure_mutable(invoice)
         item = InvoiceItem.objects.select_for_update().get(pk=item.pk, invoice=invoice)
         piece = InvoicePiece.objects.select_for_update().get(pk=item.piece_id)
 
@@ -711,7 +730,7 @@ class InvoiceService:
             measure=item.measure if measure is None else measure,
             updated_by=updated_by,
         )
-        return InvoiceService._recalculate_locked(invoice)
+        return InvoiceService._finish_mutation(invoice)
 
     @staticmethod
     @transaction.atomic
@@ -721,13 +740,13 @@ class InvoiceService:
         item: InvoiceItem,
     ) -> Invoice:
         invoice = Invoice.objects.select_for_update().get(pk=invoice.pk)
-        InvoiceService._ensure_removable(invoice)
+        InvoiceService._ensure_mutable(invoice)
         item = InvoiceItem.objects.select_for_update().get(pk=item.pk, invoice=invoice)
         piece = item.piece
         item.delete()
         if not piece.items.exists():
             piece.delete()
-        return InvoiceService._finish_removal(invoice)
+        return InvoiceService._finish_mutation(invoice)
 
     @staticmethod
     @transaction.atomic

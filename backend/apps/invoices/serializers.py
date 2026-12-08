@@ -72,6 +72,9 @@ class InvoiceSerializer(BaseModelSerializer):
         max_digits=12, decimal_places=2, read_only=True
     )
     payment_status = serializers.CharField(read_only=True)
+    rounding_adjustment = serializers.DecimalField(
+        max_digits=12, decimal_places=2, read_only=True
+    )
 
     class Meta:
         model = Invoice
@@ -85,6 +88,7 @@ class InvoiceSerializer(BaseModelSerializer):
             "discount_amount",
             "notes",
             "subtotal",
+            "rounding_adjustment",
             "total",
             "amount_paid",
             "amount_remaining",
@@ -107,6 +111,7 @@ class InvoiceSerializer(BaseModelSerializer):
             "client_name",
             "status",
             "subtotal",
+            "rounding_adjustment",
             "total",
             "amount_paid",
             "amount_remaining",
@@ -190,12 +195,10 @@ class InvoiceItemWriteSerializer(serializers.Serializer):
         required=False,
         allow_null=True,
     )
-    piece_quantity = serializers.DecimalField(
-        max_digits=12,
-        decimal_places=3,
+    piece_quantity = serializers.IntegerField(
         required=False,
         allow_null=True,
-        min_value=Decimal("0.001"),
+        min_value=1,
     )
 
     def validate_discount_amount(self, value: Decimal) -> Decimal:
@@ -244,13 +247,7 @@ class InvoicePieceWriteSerializer(serializers.Serializer):
     width = serializers.DecimalField(
         max_digits=12, decimal_places=3, required=False, allow_null=True
     )
-    quantity = serializers.DecimalField(
-        max_digits=12,
-        decimal_places=3,
-        required=False,
-        default=Decimal("1"),
-        min_value=Decimal("0.001"),
-    )
+    quantity = serializers.IntegerField(required=False, default=1, min_value=1)
     notes = serializers.CharField(required=False, allow_blank=True, default="")
     items = InvoicePieceItemWriteSerializer(many=True)
 
@@ -267,12 +264,7 @@ class InvoicePieceUpdateSerializer(serializers.Serializer):
     width = serializers.DecimalField(
         max_digits=12, decimal_places=3, required=False, allow_null=True
     )
-    quantity = serializers.DecimalField(
-        max_digits=12,
-        decimal_places=3,
-        required=False,
-        min_value=Decimal("0.001"),
-    )
+    quantity = serializers.IntegerField(required=False, min_value=1)
     notes = serializers.CharField(required=False, allow_blank=True)
 
 

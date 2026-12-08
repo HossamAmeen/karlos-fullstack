@@ -16,6 +16,7 @@ import {
   payInvoice,
   printInvoice,
   updateInvoice,
+  updateInvoiceItem,
   updateInvoicePiece,
   type Invoice,
   type InvoiceCreatePayload,
@@ -101,6 +102,16 @@ export const useInvoicesStore = defineStore('invoices', () => {
     return invoice
   }
 
+  async function updateItem(
+    invoiceId: number,
+    itemId: number,
+    payload: Partial<InvoiceItemPayload>,
+  ) {
+    const invoice = await updateInvoiceItem(invoiceId, itemId, payload)
+    current.value = invoice
+    return invoice
+  }
+
   async function removeItem(invoiceId: number, itemId: number) {
     const invoice = await deleteInvoiceItem(invoiceId, itemId)
     current.value = invoice
@@ -181,6 +192,7 @@ export const useInvoicesStore = defineStore('invoices', () => {
     create,
     updateHeader,
     addItem,
+    updateItem,
     removeItem,
     addPiece,
     updatePiece,

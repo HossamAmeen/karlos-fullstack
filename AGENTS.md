@@ -22,7 +22,7 @@ Before planning changes, read:
 
 - **Clients** — CRUD + soft delete; unique phone among active rows
 - **Service categories & services** — pricing via `cost_method` (`fixed` / `quantity` / `perimeter` / `area`); each service has a `color` hex code (default `#3b82f6`)
-- **Invoices** — draft → confirmed → cancelled; an invoice is **pieces** (e.g. glass `3×2`); each piece can carry **multiple services** with their own prices. `piece_subtotal` is one piece; `piece_total` is `piece_subtotal × piece.quantity`; invoice totals are server-authoritative. Line items denormalize `service_name` / `service_color` / `cost_method` / dimensions. `is_settled` marks fully paid invoices
+- **Invoices** — draft → confirmed → cancelled; an invoice is **pieces** (e.g. glass `3×2`); each piece can carry **multiple services** with their own prices. `piece_subtotal` is one piece; `piece_total` is `piece_subtotal × piece.quantity`, where `piece.quantity` (عدد القطع) is a **whole number** — a fraction is a 400; invoice totals are server-authoritative. The billed invoice `total` is rounded to a whole unit and then **up** to the next multiple of 5 (`round_invoice_total` in `apps/services/pricing.py`; `93 → 95`, `97 → 100`, `95.20 → 95`), with the gap exposed as `rounding_adjustment`; line/piece amounts stay unrounded. Line items denormalize `service_name` / `service_color` / `cost_method` / dimensions. `is_settled` marks fully paid invoices. **Print status, not confirmation, closes a bill:** pieces/services can be added, edited and removed until `printed_at` is stamped (so a confirmed invoice is still changeable), while the header, `confirm` and `delete` stay draft-only — `_ensure_mutable` / `_finish_mutation` in `apps/invoices/services.py`
 - **Payments / deposits** — money received from a client, optionally linked to a confirmed invoice; cannot exceed invoice `amount_remaining`
 - **Client statement** — charges (confirmed invoice totals) vs deposits (all payments); `balance_due = charged − deposits`
 - **Cash box (الخزنة)** — sidebar page listing client payments (`/api/v1/payments/`) and expenses side by side with client + date filters; each payment has a `method` (`cash` / `instapay` / `wallet`)
@@ -52,7 +52,7 @@ Before planning changes, read:
 - Vue 3 + Pinia + Vue Router; RTL Arabic UI
 - API clients under `src/api/`; stores call APIs
 - SPA flows without full page refresh where possible
-- Deploy version: bump `frontend/package.json` `version` (shown as `vX.Y.Z` on login + sidebar) so you can tell if a deploy includes latest changes; current frontend version is `7.0.3`
+- Deploy version: bump `frontend/package.json` `version` (shown as `vX.Y.Z` on login + sidebar) so you can tell if a deploy includes latest changes; current frontend version is `7.0.6`
 
 ## Local run (happy path)
 

@@ -81,6 +81,18 @@ class Invoice(BaseModel):
         return remaining if remaining > 0 else Decimal("0")
 
     @property
+    def rounding_adjustment(self) -> Decimal:
+        """Billed ``total`` minus the net amount (subtotal - discount).
+
+        Positive when the 5-step rounding stepped the total up (93 -> 95),
+        slightly negative when a fraction was dropped (95.20 -> 95.00).
+        """
+        net = self.subtotal - self.discount_amount
+        if net < 0:
+            net = Decimal("0")
+        return self.total - net
+
+    @property
     def payment_status(self) -> str:
         if self.amount_paid <= 0:
             return "unpaid"
@@ -152,11 +164,10 @@ class InvoicePiece(BaseModel):
         null=True,
         blank=True,
     )
-    quantity = models.DecimalField(
-        max_digits=12,
-        decimal_places=3,
-        default=Decimal("1"),
-        validators=[MinValueValidator(0)],
+    #: How many identical physical pieces — a count, so a whole number.
+    quantity = models.PositiveIntegerField(
+        default=1,
+        validators=[MinValueValidator(1)],
     )
     notes = models.CharField(max_length=255, blank=True, default="")
     piece_subtotal = models.DecimalField(max_digits=12, decimal_places=2, default=0)

@@ -5,7 +5,14 @@ import { useRoute, useRouter } from 'vue-router'
 
 import { ApiError } from '@/api/client'
 import { getClientStatement } from '@/api/clients'
-import type { CostMethod, InvoicePieceItemPayload } from '@/api/invoices'
+import type {
+  CostMethod,
+  InvoiceItem,
+  InvoiceItemPayload,
+  InvoicePiece,
+  InvoicePieceItemPayload,
+  InvoicePieceUpdatePayload,
+} from '@/api/invoices'
 import type { Service } from '@/api/services'
 import ClientPicker from '@/components/ClientPicker.vue'
 import ConfirmDialog from '@/components/ConfirmDialog.vue'
@@ -174,11 +181,21 @@ const draftServices = ref<DraftService[]>([])
 
 const invoice = computed(() => invoices.current)
 const isNew = computed(() => !props.id && !invoice.value?.id)
+/** The invoice header (client, date, notes) is draft-only. */
 const editable = computed(() => isNew.value || !invoice.value || invoice.value.status === 'draft')
-/** Items/pieces can be removed until the invoice is printed (or if cancelled). */
-const removable = computed(
+/**
+ * Pieces and services can be added, edited and removed until the invoice is
+ * printed — so a confirmed bill stays open for changes, a printed one does not.
+ */
+const mutable = computed(
   () => !!invoice.value && invoice.value.status !== 'cancelled' && !invoice.value.printed_at,
 )
+/** Confirmed but still open for changes: worth saying out loud in the UI. */
+const confirmedAndOpen = computed(
+  () =>
+    !!invoice.value && invoice.value.status === 'confirmed' && !invoice.value.printed_at,
+)
+const frozenByPrint = computed(() => !!invoice.value?.printed_at)
 const invoicePieces = computed(() => invoice.value?.pieces ?? [])
 const invoiceItems = computed(() => invoice.value?.items ?? [])
 const legacyInvoiceItems = computed(() =>
@@ -299,6 +316,22 @@ const removalMessages: Record<string, string> = {
   printed_at: 'لا يمكن الحذف: تمت طباعة الفاتورة.',
   items: 'لا يمكن الحذف: الفاتورة المؤكدة تحتاج خدمة واحدة على الأقل.',
   status: 'لا يمكن الحذف: الفاتورة ملغاة.',
+}
+
+const changeMessages: Record<string, string> = {
+  amount: 'لا يمكن التعديل: المبلغ المدفوع سيصبح أكبر من إجمالي الفاتورة. عدّل المدفوعات أولاً.',
+  printed_at: 'لا يمكن التعديل: تمت طباعة الفاتورة.',
+  status: 'لا يمكن التعديل: الفاتورة ملغاة.',
+  items: 'لا يمكن التعديل: الفاتورة المؤكدة تحتاج خدمة واحدة على الأقل.',
+}
+
+/** Same idea as notifyRemovalFailed, worded for an add/edit instead. */
+function changeErrorMessage(err: unknown, fallback: string) {
+  if (err instanceof ApiError && err.body && typeof err.body === 'object') {
+    const key = Object.keys(err.body as Record<string, unknown>)[0]
+    return changeMessages[key] ?? apiErrorMessage(err, fallback)
+  }
+  return fallback
 }
 
 function notifyRemovalFailed(err: unknown, fallback: string) {
@@ -614,9 +647,24 @@ const previewServices = computed(() => {
   return rows
 })
 
+// A v-model on <input type="number"> hands back a number, not a string, so
+// both helpers take either.
+/** عدد القطع is a count of physical pieces: a whole number >= 1. */
+function pieceCount(value: string | number): number {
+  const count = Number(value)
+  if (!Number.isFinite(count) || count < 1) return 1
+  return Math.floor(count)
+}
+
+function isWholeCount(value: string | number): boolean {
+  if (value === '' || value == null) return false
+  const count = Number(value)
+  return Number.isInteger(count) && count >= 1
+}
+
 const piecePreview = computed(() => {
   const one = roundMoney(previewServices.value.reduce((sum, row) => sum + serviceAmount(row), 0))
-  const qty = Number(pieceForm.quantity) || 1
+  const qty = pieceCount(pieceForm.quantity)
   return { one, all: roundMoney(one * qty), qty }
 })
 
@@ -675,13 +723,17 @@ function addServiceToDraft() {
 }
 
 async function addStandaloneItem() {
-  if (savingItem.value || !invoice.value || !editable.value) return
+  if (savingItem.value || !invoice.value || !mutable.value) return
   itemError.value = null
 
   const service = selectedService.value
   const error = validateServiceRow(service, itemForm.unit_price, itemForm.quantity, true)
   if (error || !service) {
     itemError.value = error
+    return
+  }
+  if (!isWholeCount(pieceForm.quantity)) {
+    itemError.value = 'عدد القطع يجب أن يكون رقمًا صحيحًا (1 أو أكثر) بدون كسور.'
     return
   }
 
@@ -695,7 +747,7 @@ async function addStandaloneItem() {
       discount_amount: itemForm.discount_amount || '0',
       length: pieceForm.length || undefined,
       width: pieceForm.width || undefined,
-      piece_quantity: pieceForm.quantity,
+      piece_quantity: pieceCount(pieceForm.quantity),
     })
     resetPieceForm()
   } catch (err) {
@@ -715,7 +767,7 @@ async function addPendingThroughItems(invoiceId: number, pending: DraftService[]
       length: pieceId == null ? pieceForm.length || undefined : undefined,
       width: pieceId == null ? pieceForm.width || undefined : undefined,
       piece: pieceId,
-      piece_quantity: pieceId == null ? pieceForm.quantity : undefined,
+      piece_quantity: pieceId == null ? pieceCount(pieceForm.quantity) : undefined,
     })
   }
 }
@@ -741,7 +793,7 @@ function toItemPayload(row: DraftService | {
 }
 
 async function addPiece() {
-  if (savingItem.value || !invoice.value || !editable.value) return
+  if (savingItem.value || !invoice.value || !mutable.value) return
   itemError.value = null
 
   const pending: DraftService[] = [...draftServices.value]
@@ -774,6 +826,10 @@ async function addPiece() {
     itemError.value = 'أضف خدمة واحدة على الأقل للقطعة.'
     return
   }
+  if (!isWholeCount(pieceForm.quantity)) {
+    itemError.value = 'عدد القطع يجب أن يكون رقمًا صحيحًا (1 أو أكثر) بدون كسور.'
+    return
+  }
   const requiresTwo = pending.some((row) => !row.measure && needsTwoDimensions(row.costMethod))
   const requiresOne = pending.some((row) => !row.measure && needsOneDimension(row.costMethod))
 
@@ -792,7 +848,7 @@ async function addPiece() {
       await invoices.addPiece(invoice.value.id, {
         length: pieceForm.length || undefined,
         width: pieceForm.width || undefined,
-        quantity: pieceForm.quantity || '1',
+        quantity: pieceCount(pieceForm.quantity),
         items: pending.map((row) => toItemPayload(row)),
       })
     } catch (err) {
@@ -809,7 +865,7 @@ async function addPiece() {
 }
 
 async function addServiceToPiece(pieceId: number) {
-  if (savingItem.value || !invoice.value || !editable.value) return
+  if (savingItem.value || !invoice.value || !mutable.value) return
   extraError.value = null
   const service = extraSelectedService.value
   const piece = invoice.value.pieces.find((p) => p.id === pieceId)
@@ -858,7 +914,7 @@ function openExtraForm(pieceId: number) {
 }
 
 async function removeItem(itemId: number) {
-  if (!invoice.value || !removable.value || acting.value) return
+  if (!invoice.value || !mutable.value || acting.value) return
   if (invoice.value.status === 'confirmed' && !(await askConfirm({ title: 'حذف من فاتورة مؤكدة', message: 'الفاتورة مؤكدة، سيتغير إجماليها بعد الحذف. متابعة؟', confirmText: 'حذف' }))) return
   acting.value = true
   try {
@@ -872,7 +928,7 @@ async function removeItem(itemId: number) {
 }
 
 async function removePiece(pieceId: number) {
-  if (!invoice.value || !removable.value || acting.value) return
+  if (!invoice.value || !mutable.value || acting.value) return
   if (invoice.value.status === 'confirmed' && !(await askConfirm({ title: 'حذف من فاتورة مؤكدة', message: 'الفاتورة مؤكدة، سيتغير إجماليها بعد الحذف. متابعة؟', confirmText: 'حذف' }))) return
   acting.value = true
   try {
@@ -882,6 +938,139 @@ async function removePiece(pieceId: number) {
     notifyRemovalFailed(err, 'تعذر حذف القطعة.')
   } finally {
     acting.value = false
+  }
+}
+
+// ---- editing an existing piece / service --------------------------------
+// Allowed while the invoice is a draft, and on a confirmed invoice until it is
+// printed. The server recalculates the totals and rejects an edit that would
+// drop the total below what has already been paid.
+const editPieceId = ref<number | null>(null)
+const editItemId = ref<number | null>(null)
+const savingEdit = ref(false)
+const pieceEditError = ref<string | null>(null)
+const itemEditError = ref<string | null>(null)
+const pieceEdit = reactive({ length: '', width: '', quantity: '', notes: '' })
+const itemEdit = reactive({ unit_price: '', quantity: '', measure: '', discount_amount: '0' })
+
+/** Editing a confirmed bill moves a total the client has already seen. */
+async function allowConfirmedChange(what: string) {
+  if (invoice.value?.status !== 'confirmed') return true
+  return askConfirm({
+    title: 'تعديل فاتورة مؤكدة',
+    message: `الفاتورة مؤكدة، سيتغير إجماليها بعد ${what}. متابعة؟`,
+    confirmText: 'تعديل',
+    tone: 'default',
+  })
+}
+
+function closeEditForms() {
+  editPieceId.value = null
+  editItemId.value = null
+  pieceEditError.value = null
+  itemEditError.value = null
+}
+
+function openPieceEdit(piece: InvoicePiece) {
+  closeEditForms()
+  extraPieceId.value = null
+  editPieceId.value = piece.id
+  pieceEdit.length = piece.length ?? ''
+  pieceEdit.width = piece.width ?? ''
+  pieceEdit.quantity = String(piece.quantity ?? 1)
+  pieceEdit.notes = piece.notes ?? ''
+}
+
+async function savePieceEdit(pieceId: number) {
+  if (!invoice.value || !mutable.value || savingEdit.value) return
+  pieceEditError.value = null
+  if (!isWholeCount(pieceEdit.quantity)) {
+    pieceEditError.value = 'عدد القطع يجب أن يكون رقمًا صحيحًا (1 أو أكثر) بدون كسور.'
+    return
+  }
+  if (!(await allowConfirmedChange('تعديل القطعة'))) return
+
+  const payload: InvoicePieceUpdatePayload = {
+    quantity: pieceCount(pieceEdit.quantity),
+    notes: pieceEdit.notes,
+  }
+  if (pieceEdit.length !== '') payload.length = pieceEdit.length
+  if (pieceEdit.width !== '') payload.width = pieceEdit.width
+
+  savingEdit.value = true
+  try {
+    await invoices.updatePiece(invoice.value.id, pieceId, payload)
+    closeEditForms()
+  } catch (err) {
+    await handleAuthError(err)
+    pieceEditError.value = changeErrorMessage(err, 'تعذر تعديل القطعة.')
+  } finally {
+    savingEdit.value = false
+  }
+}
+
+function openItemEdit(item: InvoiceItem) {
+  closeEditForms()
+  extraPieceId.value = null
+  editItemId.value = item.id
+  itemEdit.unit_price = item.unit_price ?? ''
+  itemEdit.quantity = item.quantity ?? ''
+  itemEdit.measure = item.measure ?? ''
+  itemEdit.discount_amount = item.discount_amount ?? '0'
+}
+
+/** Live line total for the open service edit form. */
+const itemEditPreview = computed(() => {
+  const item = invoiceItems.value.find((row) => row.id === editItemId.value)
+  if (!item) return null
+  const piece = invoicePieces.value.find((row) => row.id === item.piece)
+  const subtotal = computeLineSubtotal({
+    costMethod: item.cost_method,
+    unitPrice: Number(itemEdit.unit_price || 0),
+    quantity: itemEdit.quantity === '' ? null : Number(itemEdit.quantity),
+    length: piece?.length == null ? null : Number(piece.length),
+    width: piece?.width == null ? null : Number(piece.width),
+    measure: itemEdit.measure === '' ? null : Number(itemEdit.measure),
+  })
+  return applyDiscount(subtotal, Number(itemEdit.discount_amount || 0))
+})
+
+async function saveItemEdit(item: InvoiceItem) {
+  if (!invoice.value || !mutable.value || savingEdit.value) return
+  itemEditError.value = null
+  if (itemEdit.unit_price === '' || Number(itemEdit.unit_price) < 0) {
+    itemEditError.value = 'سعر الوحدة مطلوب ولا يقل عن صفر.'
+    return
+  }
+  if (
+    needsQuantity(item.cost_method) &&
+    (itemEdit.quantity === '' || Number(itemEdit.quantity) <= 0)
+  ) {
+    itemEditError.value = 'الكمية يجب أن تكون أكبر من صفر.'
+    return
+  }
+  if (Number(itemEdit.discount_amount || 0) < 0) {
+    itemEditError.value = 'الخصم لا يقل عن صفر.'
+    return
+  }
+  if (!(await allowConfirmedChange('تعديل الخدمة'))) return
+
+  const payload: Partial<InvoiceItemPayload> = {
+    unit_price: itemEdit.unit_price,
+    discount_amount: itemEdit.discount_amount || '0',
+  }
+  if (itemEdit.quantity !== '') payload.quantity = itemEdit.quantity
+  if (itemEdit.measure !== '') payload.measure = itemEdit.measure
+
+  savingEdit.value = true
+  try {
+    await invoices.updateItem(invoice.value.id, item.id, payload)
+    closeEditForms()
+  } catch (err) {
+    await handleAuthError(err)
+    itemEditError.value = changeErrorMessage(err, 'تعذر تعديل الخدمة.')
+  } finally {
+    savingEdit.value = false
   }
 }
 
@@ -1257,6 +1446,13 @@ watch(
     <template v-if="invoice">
       <UiCard>
         <h2 class="section-title">قطع الفاتورة</h2>
+        <p v-if="confirmedAndOpen" class="notice">
+          الفاتورة مؤكدة — يمكنك إضافة قطع أو خدمات وتعديلها حتى طباعتها، وسيتغير الإجمالي
+          تلقائيًا.
+        </p>
+        <p v-else-if="frozenByPrint" class="notice frozen">
+          تمت طباعة الفاتورة — لا يمكن إضافة أو تعديل أو حذف القطع والخدمات.
+        </p>
 
         <div class="pieces">
           <article v-for="piece in invoicePieces" :key="piece.id" class="piece-card">
@@ -1272,40 +1468,89 @@ watch(
             </header>
 
             <div class="piece-services">
-              <div v-for="item in piece.items" :key="item.id" class="item-card">
-                <div class="item-info">
-                  <div
-                    class="item-color-swatch"
-                    :style="{ backgroundColor: item.service_color }"
-                  ></div>
-                  <div>
-                    <strong>{{ item.service_name }}</strong>
-                    <p class="muted">
-                      {{ costMethodLabels[item.cost_method] ?? item.cost_method }}
-                      <template v-if="itemDimensionLabel(item, piece)"> · المقاس: {{ itemDimensionLabel(item, piece) }}</template>
-                      · سعر {{ item.unit_price }}
-                      <template v-if="item.quantity"> · كمية {{ item.quantity }}</template>
-                    </p>
+              <template v-for="item in piece.items" :key="item.id">
+                <div class="item-card">
+                  <div class="item-info">
+                    <div
+                      class="item-color-swatch"
+                      :style="{ backgroundColor: item.service_color }"
+                    ></div>
+                    <div>
+                      <strong>{{ item.service_name }}</strong>
+                      <p class="muted">
+                        {{ costMethodLabels[item.cost_method] ?? item.cost_method }}
+                        <template v-if="itemDimensionLabel(item, piece)"> · المقاس: {{ itemDimensionLabel(item, piece) }}</template>
+                        · سعر {{ item.unit_price }}
+                        <template v-if="item.quantity"> · كمية {{ item.quantity }}</template>
+                      </p>
+                    </div>
+                  </div>
+                  <div class="item-total">
+                    <span>{{ item.line_total }}</span>
+                    <div v-if="mutable" class="item-buttons">
+                      <UiButton
+                        variant="outline"
+                        size="sm"
+                        :disabled="acting || savingEdit"
+                        @click="openItemEdit(item)"
+                      >
+                        تعديل
+                      </UiButton>
+                      <UiButton
+                        variant="destructive"
+                        size="sm"
+                        :disabled="acting"
+                        @click="removeItem(item.id)"
+                      >
+                        حذف
+                      </UiButton>
+                    </div>
                   </div>
                 </div>
-                <div class="item-total">
-                  <span>{{ item.line_total }}</span>
-                  <UiButton
-                    v-if="removable"
-                    variant="destructive"
-                    size="sm"
-                    :disabled="acting"
-                    @click="removeItem(item.id)"
-                  >
-                    حذف
-                  </UiButton>
+
+                <div v-if="mutable && editItemId === item.id" class="extra-form">
+                  <h4>تعديل الخدمة: {{ item.service_name }}</h4>
+                  <div class="grid">
+                    <div>
+                      <UiLabel>سعر الوحدة</UiLabel>
+                      <UiInput v-model="itemEdit.unit_price" type="number" min="0" step="0.01" />
+                    </div>
+                    <div v-if="needsQuantity(item.cost_method)">
+                      <UiLabel>الكمية</UiLabel>
+                      <UiInput v-model="itemEdit.quantity" type="number" min="0.001" step="0.001" />
+                    </div>
+                    <div v-if="needsDimensions(item.cost_method)">
+                      <UiLabel>المقاس المحسوب (متر) — اتركه فارغًا ليُحسب من مقاس القطعة</UiLabel>
+                      <UiInput v-model="itemEdit.measure" type="number" min="0" step="0.001" />
+                    </div>
+                    <div>
+                      <UiLabel>خصم الخدمة</UiLabel>
+                      <UiInput
+                        v-model="itemEdit.discount_amount"
+                        type="number"
+                        min="0"
+                        step="0.01"
+                      />
+                    </div>
+                  </div>
+                  <p v-if="itemEditPreview != null" class="hint">
+                    إجمالي الخدمة بعد التعديل: <strong>{{ itemEditPreview.toFixed(2) }}</strong> ج.م
+                  </p>
+                  <p v-if="itemEditError" class="error">{{ itemEditError }}</p>
+                  <div class="actions">
+                    <UiButton :disabled="savingEdit" @click="saveItemEdit(item)">
+                      {{ savingEdit ? 'جاري الحفظ...' : 'حفظ التعديل' }}
+                    </UiButton>
+                    <UiButton variant="outline" :disabled="savingEdit" @click="closeEditForms">
+                      إلغاء
+                    </UiButton>
+                  </div>
                 </div>
-              </div>
+              </template>
             </div>
 
-            <div v-if="editable || removable" class="piece-actions">
+            <div v-if="mutable" class="piece-actions">
               <UiButton
-                v-if="editable"
                 variant="outline"
                 size="sm"
                 :disabled="acting"
@@ -1314,7 +1559,14 @@ watch(
                 إضافة خدمة لهذه القطعة
               </UiButton>
               <UiButton
-                v-if="removable"
+                variant="outline"
+                size="sm"
+                :disabled="acting || savingEdit"
+                @click="openPieceEdit(piece)"
+              >
+                تعديل القطعة (المقاس / العدد)
+              </UiButton>
+              <UiButton
                 variant="destructive"
                 size="sm"
                 :disabled="acting"
@@ -1324,7 +1576,45 @@ watch(
               </UiButton>
             </div>
 
-            <div v-if="editable && extraPieceId === piece.id" class="extra-form">
+            <div v-if="mutable && editPieceId === piece.id" class="extra-form">
+              <h4>تعديل القطعة</h4>
+              <div class="grid">
+                <div>
+                  <UiLabel>الطول (x) بالسم</UiLabel>
+                  <UiInput v-model="pieceEdit.length" type="number" min="0" step="0.001" />
+                </div>
+                <div>
+                  <UiLabel>العرض (y) بالسم</UiLabel>
+                  <UiInput v-model="pieceEdit.width" type="number" min="0" step="0.001" />
+                </div>
+                <div>
+                  <UiLabel>عدد القطع (رقم صحيح)</UiLabel>
+                  <UiInput
+                    v-model="pieceEdit.quantity"
+                    type="number"
+                    inputmode="numeric"
+                    min="1"
+                    step="1"
+                  />
+                </div>
+                <div class="full">
+                  <UiLabel>ملاحظات القطعة</UiLabel>
+                  <UiInput v-model="pieceEdit.notes" />
+                </div>
+              </div>
+              <p class="hint">تغيير المقاس يعيد حساب كل خدمات هذه القطعة.</p>
+              <p v-if="pieceEditError" class="error">{{ pieceEditError }}</p>
+              <div class="actions">
+                <UiButton :disabled="savingEdit" @click="savePieceEdit(piece.id)">
+                  {{ savingEdit ? 'جاري الحفظ...' : 'حفظ التعديل' }}
+                </UiButton>
+                <UiButton variant="outline" :disabled="savingEdit" @click="closeEditForms">
+                  إلغاء
+                </UiButton>
+              </div>
+            </div>
+
+            <div v-if="mutable && extraPieceId === piece.id" class="extra-form">
               <strong class="piece-size">قطعة {{ pieceSizeLabel(piece.length, piece.width) }}</strong>
               <h4>خدمة إضافية</h4>
               <div class="grid">
@@ -1445,7 +1735,7 @@ watch(
               <div class="item-total">
                 <span>{{ item.line_total }}</span>
                 <UiButton
-                  v-if="removable"
+                  v-if="mutable"
                   variant="destructive"
                   size="sm"
                   :disabled="acting"
@@ -1462,7 +1752,7 @@ watch(
           </p>
         </div>
 
-        <div v-if="editable" class="item-form">
+        <div v-if="mutable" class="item-form">
           <div v-if="clientName" class="client-banner inline">
             العميل: <strong>{{ clientName }}</strong>
             <span v-if="debtText" class="debt" :class="{ owes: (clientDebt ?? 0) > 0 }">{{ debtText }}</span>
@@ -1550,8 +1840,14 @@ watch(
           <!-- 2.5 عدد القطع + النتيجة (قابلة للتعديل وتتجاهل الطول والعرض) -->
           <div class="grid">
             <div>
-              <UiLabel>العدد</UiLabel>
-              <UiInput v-model="pieceForm.quantity" type="number" min="1" step="1" />
+              <UiLabel>عدد القطع (رقم صحيح)</UiLabel>
+              <UiInput
+                v-model="pieceForm.quantity"
+                type="number"
+                inputmode="numeric"
+                min="1"
+                step="1"
+              />
             </div>
             <div v-if="selectedService && needsDimensions(selectedService.cost_method)">
               <UiLabel>النتيجة بالمتر (المقياس المستخدم في السعر)</UiLabel>
@@ -1674,6 +1970,9 @@ watch(
           <p v-else-if="invoice.status === 'confirmed'" class="muted small">
             يمكن تعديل الخصم قبل الطباعة وقبل أي دفعة.
           </p>
+        </div>
+        <div v-if="Number(invoice.rounding_adjustment) !== 0" class="summary-row">
+          <span>تقريب لأقرب 5</span><strong>{{ invoice.rounding_adjustment }}</strong>
         </div>
         <div class="summary-row total"><span>الإجمالي</span><strong>{{ invoice.total }}</strong></div>
         <template v-if="invoice.status !== 'draft'">
@@ -1833,6 +2132,9 @@ watch(
       </table>
       <p>المجموع: {{ invoice.subtotal }}</p>
       <p>الخصم: {{ invoice.discount_amount }}</p>
+      <p v-if="Number(invoice.rounding_adjustment) !== 0">
+        تقريب لأقرب 5: {{ invoice.rounding_adjustment }}
+      </p>
       <p><strong>الإجمالي: {{ invoice.total }}</strong></p>
       <p v-if="invoice.status !== 'draft'">
         المدفوع: {{ invoice.amount_paid }} — المتبقي: {{ invoice.amount_remaining }}
@@ -2058,6 +2360,22 @@ watch(
 .draft-list {
   display: grid;
   gap: 0.5rem;
+}
+.item-buttons {
+  display: flex;
+  gap: 0.4rem;
+}
+.notice {
+  margin: 0 0 0.75rem;
+  padding: 0.5rem 0.75rem;
+  border-radius: 0.5rem;
+  font-size: 0.85rem;
+  background: hsl(var(--muted));
+  color: hsl(var(--foreground));
+  border: 1px solid hsl(var(--border));
+}
+.notice.frozen {
+  color: hsl(var(--muted-foreground));
 }
 .draft-row {
   display: flex;
