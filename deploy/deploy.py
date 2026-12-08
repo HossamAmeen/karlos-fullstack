@@ -525,10 +525,13 @@ def verify(cfg):
 def setup_ssl(srv, cfg):
     """Get Let's Encrypt certificates for all frontend and backend domains."""
     step("Installing SSL certificates (Let's Encrypt)")
+    # Install certbot AND its nginx plugin: a server may already have certbot
+    # (e.g. used for other sites) without python3-certbot-nginx, and then
+    # `certbot --nginx` fails with "The requested nginx plugin does not appear to be installed".
     srv.run(r"""
-if ! command -v certbot >/dev/null 2>&1; then
+if ! command -v certbot >/dev/null 2>&1 || ! certbot plugins 2>/dev/null | grep -q '^\* nginx'; then
     if command -v apt-get >/dev/null 2>&1; then
-        sudo apt-get install -y certbot python3-certbot-nginx
+        sudo DEBIAN_FRONTEND=noninteractive apt-get install -y certbot python3-certbot-nginx
     else
         sudo dnf install -y certbot python3-certbot-nginx 2>/dev/null || sudo yum install -y certbot python3-certbot-nginx
     fi
@@ -546,8 +549,23 @@ fi
             continue
         names = " ".join(f"-d {shlex.quote(d)}" for d in ready)
         print(f"  {side}: {', '.join(ready)}")
-        srv.run(f"sudo certbot --nginx --non-interactive --agree-tos --redirect "
-                f"-m {shlex.quote(cfg['ssl_email'])} {names}")
+        # A shared server can hold several Let's Encrypt accounts; certbot then asks
+        # "Please choose an account", which fails in --non-interactive mode.
+        # Pick one: `ssl_account` from the config, else the account that already owns
+        # this domain's certificate, else the first registered account.
+        account = shlex.quote(str(cfg.get("ssl_account") or ""))
+        first = shlex.quote(ready[0])
+        srv.run(rf"""
+ACCOUNT={account}
+if [ -z "$ACCOUNT" ]; then
+    ACCOUNT=$(sudo sed -n 's/^account *= *//p' /etc/letsencrypt/renewal/{first}.conf 2>/dev/null | head -n1)
+fi
+if [ -z "$ACCOUNT" ]; then
+    ACCOUNT=$(sudo ls /etc/letsencrypt/accounts/acme-v02.api.letsencrypt.org/directory/ 2>/dev/null | head -n1)
+fi
+sudo certbot --nginx --non-interactive --agree-tos --redirect \
+    -m {shlex.quote(cfg['ssl_email'])} ${{ACCOUNT:+--account "$ACCOUNT"}} {names}
+""")
 
 
 def notify(cfg, title, message, ok):
