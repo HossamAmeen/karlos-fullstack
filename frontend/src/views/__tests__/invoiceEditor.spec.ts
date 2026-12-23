@@ -84,6 +84,23 @@ const statement = {
   deposits: [],
 }
 
+const categories = [{ id: 3, name: 'ترميل' }]
+const services = [
+  {
+    id: 7,
+    name: 'ترميل خطوط',
+    service_category: 3,
+    cost: '250.00',
+    cost_method: 'one_dimension',
+    is_fixed_cost: false,
+    color: '#22c55e',
+  },
+]
+
+function paginated(results: unknown[]) {
+  return { count: results.length, next: null, previous: null, results }
+}
+
 interface Call {
   url: string
   method: string
@@ -102,8 +119,10 @@ function stubFetch(invoice: Record<string, unknown>) {
         method: init?.method ?? 'GET',
         body: typeof init?.body === 'string' ? init.body : null,
       })
-      let body: unknown = { count: 0, next: null, previous: null, results: [] }
+      let body: unknown = paginated([])
       if (url.includes('/statement/')) body = statement
+      else if (url.includes('/service-categories/')) body = paginated(categories)
+      else if (url.includes('/services/')) body = paginated(services)
       else if (/\/invoices\/1\//.test(url)) body = invoice
       return new Response(JSON.stringify(body), {
         status: 200,
@@ -244,5 +263,51 @@ describe('invoice editor — changing a confirmed invoice', () => {
     await flushPromises()
 
     expect(calls.some((call) => call.method === 'PATCH')).toBe(false)
+  })
+})
+
+describe('invoice editor — adding a piece', () => {
+  beforeEach(() => {
+    calls = []
+    setActivePinia(createPinia())
+  })
+
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  it('picks the service in one panel and fills size, count and price in the other', async () => {
+    const wrapper = await mountEditor(makeInvoice({ status: 'draft' }))
+    const picker = wrapper.find('.entry-picker')
+    const fields = wrapper.find('.entry-fields')
+    const pick = (label: string) =>
+      picker
+        .findAll('button')
+        .find((button) => button.text().includes(label))!
+        .trigger('click')
+
+    await wrapper.find('.entry-size input').setValue('200*100')
+    await pick('ترميل')
+    await pick('ترميل خطوط')
+    await flushPromises()
+
+    // length, width, count, measure (2 m²), unit price, total, discount
+    expect(fields.findAll('input').map((input) => input.element.value)).toEqual([
+      '200', '100', '1', '2', '250.00', '500', '0',
+    ])
+    expect(picker.find('input').exists()).toBe(false)
+
+    await fields.find('input[step="1"]').setValue('3')
+    await buttonWith(wrapper, 'حفظ القطعة')!.trigger('click')
+    await flushPromises()
+
+    const post = calls.find((call) => call.method === 'POST')
+    expect(post?.url).toContain('/api/v1/invoices/1/pieces/')
+    expect(JSON.parse(post!.body!)).toMatchObject({
+      length: '200',
+      width: '100',
+      quantity: 3,
+      items: [{ service: 7, unit_price: '250.00' }],
+    })
   })
 })

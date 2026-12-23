@@ -1760,9 +1760,10 @@ watch(
           <h3>إضافة قطعة / خدمة</h3>
           <p class="hint">اختر الخدمة أولاً، ثم أدخل المقاسات أو الكمية والسعر.</p>
 
-          <!-- 0. المقاس كتعبير (مثل 5*9) -->
-          <div class="grid">
-            <div>
+          <!-- المقاسات والعدد والسعر يمينًا، والتصنيف والخدمة يسارًا -->
+          <div class="entry-layout">
+            <!-- 0. المقاس كتعبير (مثل 5*9) -->
+            <div class="entry-size">
               <UiLabel>المقاس بالسم (مثال: 500*900)</UiLabel>
               <UiInput
                 v-model="dimExpr"
@@ -1771,141 +1772,145 @@ watch(
                 placeholder="500*900"
               />
             </div>
-          </div>
 
-          <!-- 1. التصنيفات ثم الخدمات كمربعات -->
-          <div>
-            <UiLabel>التصنيف</UiLabel>
-            <div class="box-list">
-              <button
-                v-for="cat in availableCategories"
-                :key="cat.id"
-                type="button"
-                class="pick-box"
-                :data-active="Number(itemForm.category) === cat.id"
-                @click="selectCategory(cat.id)"
-              >
-                {{ cat.name }}
-              </button>
+            <div class="entry-picker">
+              <!-- 1. التصنيفات ثم الخدمات كمربعات -->
+              <div>
+                <UiLabel>التصنيف</UiLabel>
+                <div class="box-list">
+                  <button
+                    v-for="cat in availableCategories"
+                    :key="cat.id"
+                    type="button"
+                    class="pick-box"
+                    :data-active="Number(itemForm.category) === cat.id"
+                    @click="selectCategory(cat.id)"
+                  >
+                    {{ cat.name }}
+                  </button>
+                </div>
+              </div>
+              <div v-if="itemForm.category !== ''">
+                <UiLabel>الخدمة</UiLabel>
+                <div class="box-list">
+                  <button
+                    v-for="s in filteredServices"
+                    :key="s.id"
+                    type="button"
+                    class="pick-box"
+                    :data-active="Number(itemForm.service) === s.id"
+                    @click="itemForm.service = s.id"
+                  >
+                    <strong>{{ s.name }}</strong>
+                    <small>{{ measureLabel(s) }}</small>
+                  </button>
+                </div>
+                <p v-if="selectedService" class="service-meta">
+                  <span class="pill" :data-fixed="isFixedCost(selectedService)">
+                    {{ isFixedCost(selectedService) ? 'سعر ثابت' : 'سعر غير ثابت' }}
+                  </span>
+                </p>
+              </div>
             </div>
-          </div>
-          <div v-if="itemForm.category !== ''">
-            <UiLabel>الخدمة</UiLabel>
-            <div class="box-list">
-              <button
-                v-for="s in filteredServices"
-                :key="s.id"
-                type="button"
-                class="pick-box"
-                :data-active="Number(itemForm.service) === s.id"
-                @click="itemForm.service = s.id"
-              >
-                <strong>{{ s.name }}</strong>
-                <small>{{ measureLabel(s) }}</small>
-              </button>
-            </div>
-            <p v-if="selectedService" class="service-meta">
-              <span class="pill" :data-fixed="isFixedCost(selectedService)">
-                {{ isFixedCost(selectedService) ? 'سعر ثابت' : 'سعر غير ثابت' }}
-              </span>
-            </p>
-          </div>
 
-          <!-- 2. نتيجة المقاس (قابلة للتعديل وتُستخدم في حساب السعر) -->
-          <div class="grid">
-            <div>
-              <UiLabel>الطول (x) بالسم</UiLabel>
-              <UiInput
-                v-model="pieceForm.length"
-                type="number"
-                min="0"
-                step="0.001"
-                placeholder="الطول"
-                @input="updateCalculatedPrices('dims')"
-              />
-            </div>
-            <div>
-              <UiLabel>العرض (y) بالسم</UiLabel>
-              <UiInput
-                v-model="pieceForm.width"
-                type="number"
-                min="0"
-                step="0.001"
-                placeholder="العرض"
-                @input="updateCalculatedPrices('dims')"
-              />
-            </div>
-          </div>
+            <div class="entry-fields">
+              <!-- 2. نتيجة المقاس (قابلة للتعديل وتُستخدم في حساب السعر) -->
+              <div class="grid">
+                <div>
+                  <UiLabel>الطول (x) بالسم</UiLabel>
+                  <UiInput
+                    v-model="pieceForm.length"
+                    type="number"
+                    min="0"
+                    step="0.001"
+                    placeholder="الطول"
+                    @input="updateCalculatedPrices('dims')"
+                  />
+                </div>
+                <div>
+                  <UiLabel>العرض (y) بالسم</UiLabel>
+                  <UiInput
+                    v-model="pieceForm.width"
+                    type="number"
+                    min="0"
+                    step="0.001"
+                    placeholder="العرض"
+                    @input="updateCalculatedPrices('dims')"
+                  />
+                </div>
+              </div>
 
-          <!-- 2.5 عدد القطع + النتيجة (قابلة للتعديل وتتجاهل الطول والعرض) -->
-          <div class="grid">
-            <div>
-              <UiLabel>عدد القطع (رقم صحيح)</UiLabel>
-              <UiInput
-                v-model="pieceForm.quantity"
-                type="number"
-                inputmode="numeric"
-                min="1"
-                step="1"
-              />
-            </div>
-            <div v-if="selectedService && needsDimensions(selectedService.cost_method)">
-              <UiLabel>النتيجة بالمتر (المقياس المستخدم في السعر)</UiLabel>
-              <UiInput
-                v-model="itemForm.measure"
-                type="number"
-                min="0"
-                step="0.001"
-                @input="updateCalculatedPrices('measure')"
-              />
-            </div>
-          </div>
+              <!-- 2.5 عدد القطع + النتيجة (قابلة للتعديل وتتجاهل الطول والعرض) -->
+              <div class="grid">
+                <div>
+                  <UiLabel>عدد القطع (رقم صحيح)</UiLabel>
+                  <UiInput
+                    v-model="pieceForm.quantity"
+                    type="number"
+                    inputmode="numeric"
+                    min="1"
+                    step="1"
+                  />
+                </div>
+                <div v-if="selectedService && needsDimensions(selectedService.cost_method)">
+                  <UiLabel>النتيجة بالمتر (المقياس المستخدم في السعر)</UiLabel>
+                  <UiInput
+                    v-model="itemForm.measure"
+                    type="number"
+                    min="0"
+                    step="0.001"
+                    @input="updateCalculatedPrices('measure')"
+                  />
+                </div>
+              </div>
 
-          <!-- 3. الكمية للخدمة (إن كانت ذات كمية) -->
-          <div v-if="selectedService && needsQuantity(selectedService.cost_method)" class="grid">
-            <div>
-              <UiLabel>الكمية</UiLabel>
-              <UiInput
-                v-model="itemForm.quantity"
-                type="number"
-                min="0.001"
-                step="0.001"
-                @input="updateCalculatedPrices('unit')"
-              />
-            </div>
-          </div>
+              <!-- 3. الكمية للخدمة (إن كانت ذات كمية) -->
+              <div v-if="selectedService && needsQuantity(selectedService.cost_method)" class="grid">
+                <div>
+                  <UiLabel>الكمية</UiLabel>
+                  <UiInput
+                    v-model="itemForm.quantity"
+                    type="number"
+                    min="0.001"
+                    step="0.001"
+                    @input="updateCalculatedPrices('unit')"
+                  />
+                </div>
+              </div>
 
-          <!-- 4. سعر الوحدة وإجمالي سعر الخدمة للقطعة وخصم الخدمة -->
-          <div v-if="selectedService" class="grid">
-            <div>
-              <UiLabel>سعر الوحدة</UiLabel>
-              <UiInput
-                v-model="itemForm.unit_price"
-                type="number"
-                min="0"
-                step="0.01"
-                @input="updateCalculatedPrices('unit')"
-              />
-            </div>
-            <div>
-              <UiLabel>إجمالي سعر الخدمة للقطعة</UiLabel>
-              <UiInput
-                v-model="itemForm.total_price"
-                type="number"
-                min="0"
-                step="0.01"
-                @input="updateCalculatedPrices('total')"
-              />
-            </div>
-            <div>
-              <UiLabel>خصم الخدمة</UiLabel>
-              <UiInput
-                v-model="itemForm.discount_amount"
-                type="number"
-                min="0"
-                step="0.01"
-                @input="updateCalculatedPrices('unit')"
-              />
+              <!-- 4. سعر الوحدة وإجمالي سعر الخدمة للقطعة وخصم الخدمة -->
+              <div v-if="selectedService" class="grid">
+                <div>
+                  <UiLabel>سعر الوحدة</UiLabel>
+                  <UiInput
+                    v-model="itemForm.unit_price"
+                    type="number"
+                    min="0"
+                    step="0.01"
+                    @input="updateCalculatedPrices('unit')"
+                  />
+                </div>
+                <div>
+                  <UiLabel>إجمالي سعر الخدمة للقطعة</UiLabel>
+                  <UiInput
+                    v-model="itemForm.total_price"
+                    type="number"
+                    min="0"
+                    step="0.01"
+                    @input="updateCalculatedPrices('total')"
+                  />
+                </div>
+                <div>
+                  <UiLabel>خصم الخدمة</UiLabel>
+                  <UiInput
+                    v-model="itemForm.discount_amount"
+                    type="number"
+                    min="0"
+                    step="0.01"
+                    @input="updateCalculatedPrices('unit')"
+                  />
+                </div>
+              </div>
             </div>
           </div>
 
@@ -2394,6 +2399,49 @@ watch(
 .extra-form h4 {
   margin: 0;
   font-size: 1rem;
+}
+/*
+ * Adding a piece: size, count and price on the right, category and service on
+ * the left. Follows the form's own width, not the viewport's, because the
+ * sidebar takes 16rem on desktop; a narrower form stacks in source order.
+ */
+.item-form {
+  container-type: inline-size;
+}
+.entry-layout,
+.entry-picker,
+.entry-fields {
+  display: grid;
+  gap: 0.85rem;
+  align-content: start;
+}
+/* A label that wraps must not push its input out of line with its neighbour. */
+.entry-fields .grid {
+  align-items: end;
+}
+@container (min-width: 40rem) {
+  .entry-layout {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-template-rows: auto 1fr;
+    grid-template-areas:
+      'size picker'
+      'fields picker';
+    column-gap: 1.5rem;
+  }
+  .entry-size {
+    grid-area: size;
+  }
+  .entry-fields {
+    grid-area: fields;
+  }
+  .entry-fields .grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .entry-picker {
+    grid-area: picker;
+    padding-inline-start: 1.5rem;
+    border-inline-start: 1px solid hsl(var(--border));
+  }
 }
 .service-meta {
   margin: 0.4rem 0 0;
