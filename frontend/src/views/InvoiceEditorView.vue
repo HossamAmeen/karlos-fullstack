@@ -1952,7 +1952,7 @@ watch(
         </div>
       </UiCard>
 
-      <UiCard class="summary sticky">
+      <UiCard class="summary">
         <h2 class="section-title">الملخص</h2>
         <div class="summary-row"><span>مجموع القطع</span><strong>{{ invoice.subtotal }}</strong></div>
         <div v-if="!discountEditable" class="summary-row">
@@ -2527,13 +2527,6 @@ watch(
 .pill[data-status='cancelled'] {
   background: hsl(0 40% 92%);
   color: hsl(0 45% 35%);
-}
-@media (max-width: 767px) {
-  .sticky {
-    position: sticky;
-    bottom: 0.5rem;
-    z-index: 5;
-  }
 }
 .confirm-dialog-content {
   display: flex;
